@@ -76,22 +76,23 @@ int MIO_ReadData(MIOStream *stream, MIOData *data);
 
 #ifdef MEDIA_IO_IMPLEMENTATION
 
+#ifdef _WIN32
+# define _CRT_SECURE_NO_WARNINGS
+#endif
+
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 
-#if !defined(MIO_MALLOC) && !defined(MIO_FREE)
+#if !defined(MIO_MALLOC) && !defined(MIO_FREE) && !defined(MIO_REALLOC)
 # include <stdlib.h>
 # define MIO_MALLOC malloc
 # define MIO_FREE free
+# define MIO_REALLOC realloc
 #else
-# if !defined(MIO_FREE) || !defined(MIO_MALLOC)
-#  error "Error: MIO_FREE must be defined when MIO_MALLOC is defined"
+# if !defined(MIO_FREE) || !defined(MIO_MALLOC) || !defined(MIO_REALLOC)
+#  error "Error: MIO_FREE, MIO_MALLOC, MIO_REALLOC must all be either defined or undefined together"
 # endif
-#endif
-
-#ifdef _WIN32
-# define _CRT_SECURE_NO_WARNINGS
 #endif
 
 #ifdef MIO_ENABLE_LOGGING
@@ -132,7 +133,7 @@ static void _mio_log(const char* s, ...) {
 # define MIO_MAX_ALLOWED_FILE_NAME_LENGTH 255
 #endif
 
-#define ZERO_MEM(ptr) \
+#define MIO_ZERO_MEM(ptr) \
     memset(ptr, 0, sizeof(*ptr))
 
 // Internal Data Types
@@ -142,11 +143,23 @@ typedef enum {
     WAV,
 } _MIOFileType;
 
-//TODO:
+typedef struct _MIOWavListInfo_ _MIOWavListInfo;
+
+struct _MIOWavListInfo_ {
+    uint32_t sz;
+    char tag[4];
+    char* txt;
+    _MIOWavListInfo *next;
+};
+
 typedef struct {
+    // NOTE: Throughout this struct the 'offset' field denotes the location that the
+    //       data portion of the chunk begins, not the location of the chunk tag or
+    //       the length field. The 'sz' field always denotes the size of the chunk
     uint32_t sz;
     struct {
-        uint32_t sz;                // Block Size
+        uint32_t sz;
+        size_t offset;
         uint16_t af;                // Audio Format
         uint16_t nch;               // Number of Channels
         uint32_t sr;                // Sample Rate
@@ -154,15 +167,26 @@ typedef struct {
         uint16_t bb;                // Bytes per Block
         uint16_t bs;                // Bits per Sample
         uint16_t esz;               // Bytes in the chunk extension
+        uint16_t vbs;               // Valid bits per sample
+        uint32_t cm;                // Channel Mask
+        uint8_t sfg[16];            // Sub-format GUID
     } fmt;
     struct {
         uint32_t sz;
-    } junk;
+        size_t offset;
+    } junk;                         // WARN: This implies that there will only be one JUNK chunk but that is not necessarily true
     struct {
+        size_t sz;
         size_t offset;
     } data;
     struct {
+    } fact;
+    struct {
     } smpl;
+    struct {
+        uint32_t sz;
+        _MIOWavListInfo* info;
+    } list;
 } _MIOWavData;
 
 struct _MIOStream {
@@ -244,6 +268,9 @@ static size_t _MIOGetFileOffset(MIOStream *s);
 *   _MIOReadBytes[n]() reads bytes from [s] to [buf] but returns 1 on failure and
 *   0 on success
 */
+static inline int _MIOReadBytes64(MIOStream *s, void *buf);
+static inline int _MIOReadBytes32(MIOStream *s, void *buf);
+static inline int _MIOReadBytes16(MIOStream *s, void *buf);
 static inline int _MIOReadBytes8(MIOStream *s, void *buf);
 static inline int _MIOReadBytes4(MIOStream *s, void *buf);
 static inline int _MIOReadBytes2(MIOStream *s, void *buf);
@@ -266,6 +293,12 @@ static int _MIOPeekBytes(MIOStream *s, void* buf, size_t n);
 #define WAVE_FORMAT_IEEE_FLOAT 0x0003
 #define WAVE_FORMAT_EXTENSIBLE 0xFFFE
 
+const char list_tags[][4] = {
+    "IARL", "IART", "ICMS", "ICMT", "ICOP", "ICRD",
+    "IENG", "IGNR", "IKEY", "IMED", "INAM", "IPRD",
+    "ISBJ", "ISFT", "ISRC", "ISRF", "ITCH", {0}
+};
+
 /*
 *-------------------------------------------------------------------------------
 *                             WAV Function Prototypes
@@ -275,15 +308,23 @@ static int _MIOPeekBytes(MIOStream *s, void* buf, size_t n);
 /*
 *   Returns 1 if [tag1] and [tag2] are the same, else it returns 0
 */
-static int _WAV_TagCmp(char* tag1, char* tag2);
+static int _WAV_TagCmp(const char* tag1, const char* tag2);
 
 /*
-*   WAV Chunk Readers
+*   WAV Chunk Readers, returns 1 on failure and 0 on success
 */
 static int _WAV_ReadFMTChunk(MIOStream *s);
 static int _WAV_ReadChunkUnknown(MIOStream *s);
 static int _WAV_ReadJUNKChunk(MIOStream *s);
 static int _WAV_ReadDATAChunk(MIOStream *s);
+static int _WAV_ReadLISTChunk(MIOStream *s);
+static int _WAV_CheckLISTINFOTag(const char* tag);
+static int _WAV_ReadLISTINFOChunk(MIOStream *s, const char* tag);   // This function returns the number of bytes read, failure is denoted by a 0 or -1
+
+/*
+*   Creates a _MIOWavListInfo node in the 
+*/
+static _MIOWavListInfo* _WAV_AppendListInfoNode(MIOStream *s);
 
 /*
 *   Reads and parses the header chunks of [s]
@@ -302,7 +343,7 @@ MIOStream* MIO_OpenStream(char *file, MIOStreamMode mode) {
     if(!stream)
         goto error;
 
-    ZERO_MEM(stream);
+    MIO_ZERO_MEM(stream);
 
     stream->buffer = MIO_MALLOC(_MIO_INTERNAL_BUFFER_SIZE);
     if(!stream->buffer)
@@ -502,6 +543,12 @@ static int _MIOReadBytes(MIOStream *s, void* buf, size_t n) {
         return n;
     } else if(bytes_in_stream == n) {
         memcpy(buf, (void*)((char*)s->buffer + s->buffer_cursor), n);
+
+        /* If eof gets reached by PeekBytes before this call then the buffer
+        *  cursor won't be updated and garbage data can be read, this prevents that */
+        s->buffer_cursor = 0;
+        s->data_length = 0;
+
         _ReadBlockIntoStream(s);
         return n;
     } else {
@@ -541,6 +588,24 @@ static int _MIOReadBytes(MIOStream *s, void* buf, size_t n) {
 
         return num_read;
     }
+}
+
+static inline int _MIOReadBytes64(MIOStream *s, void *buf) {
+    if(_MIOReadBytes(s, buf, 64) != 64)
+        return 1;
+    return 0;
+}
+
+static inline int _MIOReadBytes32(MIOStream *s, void *buf) {
+    if(_MIOReadBytes(s, buf, 32) != 32)
+        return 1;
+    return 0;
+}
+
+static inline int _MIOReadBytes16(MIOStream *s, void *buf) {
+    if(_MIOReadBytes(s, buf, 16) != 16)
+        return 1;
+    return 0;
 }
 
 static inline int _MIOReadBytes8(MIOStream *s, void *buf) {
@@ -606,24 +671,24 @@ static int _MIOSkipBytes(MIOStream *s, size_t n) {
         s->buffer_cursor += n;
         return n;
     } else {
-        size_t head_length = s->data_length - s->buffer_cursor;
-        size_t file_length = s->file_length - ftell(s->file);
-        size_t total_length = file_length + head_length;
+        size_t head_length = s->data_length - s->buffer_cursor; // Length left in buffer
+        size_t file_length = s->file_length - ftell(s->file);   // Length in file after file cursor
+        size_t total_length = file_length + head_length;        // Length left in file and buffer
+        size_t skip = 0;
         if(n >= total_length) {
             fseek(s->file, 0, SEEK_END);
             s->eof = 1;
             s->buffer_cursor = s->data_length; // Safety for _MIOGetFileOffset
             return total_length;
         }
-        size_t skip = 0;
-        while(n > s->buffer_capacity) {
-            skip++;
-            n -= s->buffer_capacity;
-        }
+
+        n -= head_length;
+        skip = n / s->buffer_capacity;
+        n -= skip * s->buffer_capacity;
         fseek(s->file, skip * s->buffer_capacity, SEEK_CUR);
         _ReadBlockIntoStream(s);
         s->buffer_cursor += n;
-        return (n + (skip * s->buffer_capacity));
+        return (n + (skip * s->buffer_capacity) + head_length);
     }
 }
 
@@ -637,7 +702,7 @@ static size_t _MIOGetFileOffset(MIOStream *s) {
 *-------------------------------------------------------------------------------
 */
 
-static int _WAV_TagCmp(char* tag1, char* tag2) {
+static int _WAV_TagCmp(const char* tag1, const char* tag2) {
     return ((tag1[0] == tag2[0]) && (tag1[1] == tag2[1])) &&
             ((tag1[2] == tag2[2]) && (tag1[3] == tag2[3]));
 }
@@ -674,6 +739,20 @@ static int _WAV_ReadFMTChunk(MIOStream *s) {
         }
         case 40:
         {
+            if(_MIOReadBytes2(s, &s->wav.fmt.af) ||
+               _MIOReadBytes2(s, &s->wav.fmt.nch) ||
+               _MIOReadBytes4(s, &s->wav.fmt.sr) ||
+               _MIOReadBytes4(s, &s->wav.fmt.br) ||
+               _MIOReadBytes2(s, &s->wav.fmt.bb) ||
+               _MIOReadBytes2(s, &s->wav.fmt.bs) ||
+               _MIOReadBytes2(s, &s->wav.fmt.esz))
+                return 1;
+            if(s->wav.fmt.esz != 22)
+                return 1;
+            if(_MIOReadBytes2(s, &s->wav.fmt.vbs) ||
+               _MIOReadBytes4(s, &s->wav.fmt.cm) ||
+               _MIOReadBytes16(s, &s->wav.fmt.sfg))
+                return 1;
             break;
         }
         default:
@@ -687,30 +766,126 @@ static int _WAV_ReadChunkUnknown(MIOStream *s) {
     if(_MIOReadBytes4(s, &length))
         return 1;
 
-    MIO_WARNING("Unknown chunk with length %u", length);
-
     _MIOSkipBytes(s, length);
     return 0;
 }
 
 static int _WAV_ReadJUNKChunk(MIOStream *s) {
-    uint32_t length = 0;
-    if(_MIOReadBytes4(s, &length))
+    if(_MIOReadBytes4(s, &s->wav.junk.sz))
         return 1;
 
-    _MIOSkipBytes(s, length);
+    s->wav.junk.offset = _MIOGetFileOffset(s);
+
+    if(_MIOSkipBytes(s, s->wav.junk.sz) != s->wav.junk.sz)
+        return 1;
     return 0;
 }
 
 static int _WAV_ReadDATAChunk(MIOStream *s) {
-    uint32_t length = 0;
-    if(_MIOReadBytes4(s, &length))
+    if(_MIOReadBytes4(s, &s->wav.data.sz))
         return 1;
-    MIO_INFO("Data length: %u", length);
 
     s->wav.data.offset = _MIOGetFileOffset(s);
-    if(_MIOSkipBytes(s, length) != length)
+
+    if(_MIOSkipBytes(s, s->wav.data.sz) != s->wav.data.sz)
         return 1;
+    return 0;
+}
+
+static _MIOWavListInfo* _WAV_AppendListInfoNode(MIOStream *s) {
+    _MIOWavListInfo *node = s->wav.list.info;
+    while(node != 0)
+        node = node->next;
+    node = MIO_MALLOC(sizeof *node);
+    if(!node) return 0;
+    MIO_ZERO_MEM(node);
+    return node;
+}
+
+static int _WAV_CheckLISTINFOTag(const char* tag) {
+    for(int i = 0; *list_tags[i]; i++) {
+        if(_WAV_TagCmp(tag, list_tags[i]))
+           return 0;
+    }
+    return 1;
+}
+
+static int _WAV_ReadLISTINFOChunk(MIOStream *s, const char* tag) {
+    // If the tag type isn't supported we'll just skip it
+    if(_WAV_CheckLISTINFOTag(tag)) {
+        uint32_t length = 0;
+        if(_MIOReadBytes4(s, &length))
+            return -1;
+        return 4 + _MIOSkipBytes(s, length);
+    }
+
+    size_t num_read = 4; // Start at 4 because we read the chunk size
+    _MIOWavListInfo* node = _WAV_AppendListInfoNode(s);
+    if(!node) return -1;
+    if(_MIOReadBytes4(s, &node->sz))
+        return -1;
+
+    if(node->sz & 1)
+        node->sz++;
+
+    node->txt = MIO_MALLOC(node->sz);
+    if(!node->txt)
+        return -1;
+    MIO_ZERO_MEM(node->txt);
+
+    memcpy(node->tag, tag, 4);
+
+    num_read += _MIOReadBytes(s, node->txt, node->sz);
+    if(num_read - 4 != node->sz)
+        return -1;
+
+    MIO_INFO("LIST INFO Chunk [%.4s] with length %u and text: %.*s", tag, node->sz, node->sz, node->txt);
+
+    return num_read;
+}
+
+
+static int _WAV_ReadLISTChunk(MIOStream *s) {
+    if(_MIOReadBytes4(s, &s->wav.list.sz))
+        return 1;
+
+    if(s->wav.list.sz < 4) {
+        _MIOSkipBytes(s, s->wav.list.sz);
+        return 0;
+    } else {
+        size_t bytes_read = 4; // Start at 4 because of the LIST chunk identifier
+        char list_tag[4] = {0};
+        if(_MIOReadBytes4(s, list_tag))
+            return 1;
+
+        if(_WAV_TagCmp(list_tag, "INFO")) {
+            /* The INFO chunk does not have its own size field but
+             * rather inherits the field from its parent chunk
+             * thus a block looks like
+             * [LIST####INFOtag1####tagtext_tag2####tagtext_]
+             * Each tag within the text contains the length of the tag
+             * then the text associated with the tag, if the length is
+             * not word aligned (i.e. tag_length & 1 is not 0) then a
+             * padding byte is added to the end of the text, it is not
+             * guaranteed that text will be null terminated, but any
+             * files sourced from ffmpeg will be */
+            do {
+                if(_MIOReadBytes4(s, list_tag))
+                    return 1;
+                bytes_read += 4;
+                int num_read = _WAV_ReadLISTINFOChunk(s, list_tag);
+                if(num_read <= 0)
+                    return 1;
+                else bytes_read += num_read;
+            } while(s->wav.list.sz - bytes_read > 8);
+            size_t remainder = s->wav.list.sz - bytes_read;
+            if(remainder > 0)
+                _MIOSkipBytes(s, remainder);
+        } else {
+            _MIOSkipBytes(s, s->wav.list.sz - bytes_read);
+        }
+    }
+
     return 0;
 }
 
@@ -745,9 +920,6 @@ static int _WAV_ReadHeaderChunks(MIOStream *s) {
         if(s->eof && (s->data_length == s->buffer_cursor))
             break;
 
-        MIO_INFO("Current tag: %.4s", cur_tag);
-        MIO_INFO("Tag as hex: %x%x%x%x", *cur_tag, *(cur_tag+1), *(cur_tag+2), *(cur_tag+3));
-        MIO_INFO("offset: %llu", _MIOGetFileOffset(s));
         if(_WAV_TagCmp(cur_tag, "JUNK")) {
             if(_WAV_ReadJUNKChunk(s))
                 return 1;
@@ -759,8 +931,14 @@ static int _WAV_ReadHeaderChunks(MIOStream *s) {
             if(_WAV_ReadDATAChunk(s))
                 return 1;
             data = 1;
+        } else if(_WAV_TagCmp(cur_tag, "LIST")) {
+            if(_WAV_ReadLISTChunk(s))
+                return 1;
         } else {
-            MIO_WARNING("Unknown chunk [%.4s]", cur_tag);
+            uint32_t len;
+            if(_MIOPeekBytes(s, &len, 4) != 4)
+                return 1;
+            MIO_WARNING("Unknown chunk [%.4s] with length [%u]", cur_tag, len);
             if(_WAV_ReadChunkUnknown(s))
                 return 1;
         }
@@ -771,6 +949,10 @@ static int _WAV_ReadHeaderChunks(MIOStream *s) {
 
     return 0;
 }
+
+#ifdef _WIN32
+# undef _CRT_SECURE_NO_WARNINGS
+#endif
 
 #endif //MEDIA_IO_IMPLEMENTATION
 
