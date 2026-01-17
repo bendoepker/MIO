@@ -11,20 +11,16 @@
 *       MEDIA_IO_IMPLEMENTATION
 *           Should be defined in exactly one non-header file to compile the source
 *
-*       MIO_MALLOC [malloc function]
-*           Defines an alternative function to malloc that will be used as an
-*           allocator for all of the Media IO Library, this should have the
-*           same prototype as malloc from the C standard library
+*       MIO_MALLOC [malloc function] / MIO_REALLOC [realloc function] / MIO_FREE [free function]
+*           Defines an alternative function to malloc/realloc/free that will be
+*           used as an allocator for all of the Media IO Library, this should
+*           have the same prototype as the functions from the C standard library
 *
-*           Defining MIO_MALLOC means that you must also define MIO_FREE
-*
-*       MIO_FREE [free function]
-*           Defines an alternative free function that will be used as to
-*           free data within the Media IO Library, this should have the same
-*           prototype as free from the C Standard Library
+*           Defining any of these means you must define the others as well
 *
 *       MIO_INTERNAL_BUFFER_SIZE [buffer size]
-*           Defines the size of the internal buffer used in the MIOStream object in KiB
+*           Defines the size of the internal buffer used in the MIOStream object in KiB,
+*           default is 512 KiB
 *
 *       MIO_MAX_ALLOWED_FILE_NAME_LENGTH [file name length]
 *           Defines the maximum file name length that will be tested for and accepted by
@@ -32,25 +28,31 @@
 *
 *       MIO_ENABLE_LOGGING
 *           When defined errors and warnings will be logged to stderr
+*
+*
+*
+*
+*   File Overview / Table of Contents
+*
+*       A) External API
+*           Data types
+*           Function prototypes
+*
+*       B) Implementation
+*           I) Macros / Preprocessor definitions
+*           II) Data types
+*           III) Internal function prototypes
+*           IV) WAV Declarations
+*               i) WAV Preprocessor symbols / Data types
+*               ii) WAV Function prototypes
+*           V) External api implementation
+*           VI) Internal common api implementation
+*           VII) WAV Function implementation
+*
 */
 
 #define MEDIA_IO_IMPLEMENTATION
 #define MIO_ENABLE_LOGGING
-
-typedef enum {
-    FLOAT_32,
-    FLOAT_64,
-    UNSIGNED_INT_8,
-    INT_16,
-    INT_32,
-    INT_64,
-} MIOSampleFormat;
-
-typedef struct {
-    MIOSampleFormat format;
-    size_t num_samples;
-    void* data;
-} MIOData;
 
 typedef enum {
     WRITE,
@@ -71,8 +73,16 @@ MIOStream* MIO_OpenStream(char* file, MIOStreamMode mode);
 */
 void MIO_CloseStream(MIOStream *stream);
 
-int MIO_WriteData(MIOStream *stream, MIOData *data);
-int MIO_ReadData(MIOStream *stream, MIOData *data);
+/*
+*   Writes [num_samples] from [data] to the [stream]
+*/
+size_t MIO_WriteData(MIOStream *stream, float *data, size_t num_samples);
+
+/*
+*   Reads [num_samples] from the [stream] to [data]
+*   [data] must contain enough writable space to hold at most [num_samples]
+*/
+size_t MIO_ReadData(MIOStream *stream, float* data, size_t num_samples);
 
 #ifdef MEDIA_IO_IMPLEMENTATION
 
@@ -136,12 +146,27 @@ static void _mio_log(const char* s, ...) {
 #define MIO_ZERO_MEM(ptr) \
     memset(ptr, 0, sizeof(*ptr))
 
+#define MIO_MAX(x, y) \
+    ((x > y) ? x : y)
+#define MIO_MIN(x, y) \
+    ((x > y) ? y : x)
+
 // Internal Data Types
 
 typedef enum {
     UNKNOWN,
     WAV,
 } _MIOFileType;
+
+typedef enum {
+    FLOAT_32,
+    FLOAT_64,
+    UNSIGNED_INT_8,
+    INT_16,
+    INT_24,
+    INT_32,
+    INT_64,
+} _MIOSampleFormat;
 
 typedef struct _MIOWavListInfo_ _MIOWavListInfo;
 
@@ -155,7 +180,8 @@ struct _MIOWavListInfo_ {
 typedef struct {
     // NOTE: Throughout this struct the 'offset' field denotes the location that the
     //       data portion of the chunk begins, not the location of the chunk tag or
-    //       the length field. The 'sz' field always denotes the size of the chunk
+    //       the length field.
+    //       The 'sz' field always denotes the size of the chunk
     uint32_t sz;
     struct {
         uint32_t sz;
@@ -178,8 +204,13 @@ typedef struct {
     struct {
         size_t sz;
         size_t offset;
+        size_t dc;                  // Data cursor AKA current offset from wav.data.offset
+        size_t bps;                 // Number of bytes in each sample
     } data;
     struct {
+        uint32_t sz;
+        uint32_t ns;                // Number of samples contained in the file
+        size_t offset;
     } fact;
     struct {
     } smpl;
@@ -192,6 +223,7 @@ typedef struct {
 struct _MIOStream {
     _MIOFileType file_type;
     MIOStreamMode mode;             // Read, Write, etc
+    _MIOSampleFormat sample_format;
 
     uint8_t eof;                    // End of file bit
     FILE* file;
@@ -199,6 +231,7 @@ struct _MIOStream {
     size_t data_length;             // Amount of data within the buffer
     size_t buffer_capacity;         // Amount of data that the buffer can store
     void* buffer;                   // Buffered data
+    void* tmp_buf;                  // Temporary buffer
 
     size_t buffer_cursor;           // Position in the buffer that will be read or written to next
     union {
@@ -285,6 +318,30 @@ static inline int _MIOReadBytes1(MIOStream *s, void *buf);
 static int _MIOPeekBytes(MIOStream *s, void* buf, size_t n);
 
 /*
+*   Sets the buffer cursor to [n]
+*
+*   Returns 0 on success, returns 1 on out of bounds error
+*/
+static int _MIOSeekToOffset(MIOStream *s, size_t n);
+
+/*
+*-------------------------------------------------------------------------------
+*                           Sample type converters
+*-------------------------------------------------------------------------------
+*/
+size_t _BytesPerSampleType(_MIOSampleFormat af);
+void _ConvertToFloat(void* input_buffer, float* output_buffer,
+                           _MIOSampleFormat input_type, size_t buffer_size);
+void _ConvertFromFloat(float* input_buffer, void* output_buffer,
+                            _MIOSampleFormat output_type, size_t buffer_size);
+static inline void _int16_to_float32(int16_t* input_buffer, float* output_buffer, uint32_t buffer_size);
+static inline void _int24_to_float32(void* input_buffer, float* output_buffer, uint32_t buffer_size);
+static inline void _int32_to_float32(int32_t* input_buffer, float* output_buffer, uint32_t buffer_size);
+static inline void _float32_to_int16(float* input_buffer, int16_t* output_buffer, uint32_t buffer_size);
+static inline void _float32_to_int24(float* input_buffer, void* output_buffer, uint32_t buffer_size);
+static inline void _float32_to_int32(float* input_buffer, int32_t* output_buffer, uint32_t buffer_size);
+
+/*
 *-------------------------------------------------------------------------------
 *                                WAV Definitions
 *-------------------------------------------------------------------------------
@@ -305,6 +362,9 @@ const char list_tags[][4] = {
 *-------------------------------------------------------------------------------
 */
 
+static size_t _WAV_ReadData(MIOStream *s, float* data, size_t num_samples);
+static size_t _WAV_WriteData(MIOStream *s, float* data, size_t num_samples); //TODO:
+
 /*
 *   Returns 1 if [tag1] and [tag2] are the same, else it returns 0
 */
@@ -315,6 +375,7 @@ static int _WAV_TagCmp(const char* tag1, const char* tag2);
 */
 static int _WAV_ReadFMTChunk(MIOStream *s);
 static int _WAV_ReadChunkUnknown(MIOStream *s);
+static int _WAV_ReadFACTChunk(MIOStream *s);
 static int _WAV_ReadJUNKChunk(MIOStream *s);
 static int _WAV_ReadDATAChunk(MIOStream *s);
 static int _WAV_ReadLISTChunk(MIOStream *s);
@@ -333,6 +394,12 @@ static _MIOWavListInfo* _WAV_AppendListInfoNode(MIOStream *s);
 */
 static int _WAV_ReadHeaderChunks(MIOStream *s);
 
+/*
+*-------------------------------------------------------------------------------
+*                          External function definitions
+*-------------------------------------------------------------------------------
+*/
+
 MIOStream* MIO_OpenStream(char *file, MIOStreamMode mode) {
     MIOStream* stream = 0;
 
@@ -349,6 +416,10 @@ MIOStream* MIO_OpenStream(char *file, MIOStreamMode mode) {
     if(!stream->buffer)
         goto error;
     stream->buffer_capacity = (_MIO_INTERNAL_BUFFER_SIZE);
+
+    stream->tmp_buf = MIO_MALLOC(_MIO_INTERNAL_BUFFER_SIZE);
+    if(!stream->tmp_buf)
+        goto error;
 
     size_t file_name_length = _strnlen(file, MIO_MAX_ALLOWED_FILE_NAME_LENGTH);
     _MIOFileType guessed_file_type = _FileTypeFromExtension(file, file_name_length);
@@ -399,6 +470,8 @@ MIOStream* MIO_OpenStream(char *file, MIOStreamMode mode) {
     return stream;
 
 error:
+    if(stream->tmp_buf)
+        MIO_FREE(stream->tmp_buf);
     if(stream->buffer)
         MIO_FREE(stream->buffer);
     if(stream->file)
@@ -414,6 +487,21 @@ void MIO_CloseStream(MIOStream *s) {
         fclose(s->file);
     MIO_FREE(s);
 }
+
+size_t MIO_ReadData(MIOStream *s, float* data, size_t num_samples) {
+    switch(s->file_type) {
+        case WAV:
+            return _WAV_ReadData(s, data, num_samples);
+        case UNKNOWN:
+            return 0;
+    }
+}
+
+/*
+*-------------------------------------------------------------------------------
+*                          Internal function definitions
+*-------------------------------------------------------------------------------
+*/
 
 static size_t _strnlen(const char* str, size_t n) {
     const char *str2 = str;
@@ -692,8 +780,143 @@ static int _MIOSkipBytes(MIOStream *s, size_t n) {
     }
 }
 
+static int _MIOSeekToOffset(MIOStream *s, size_t n) {
+    if(!s)
+        return 1;
+
+    if(s->mode == READ) {
+        if(s->file_length < n)
+            return 1;
+
+        size_t file_pos = ftell(s->file);
+        size_t buffer_pos = file_pos - s->data_length;
+        if(n > buffer_pos && n < buffer_pos + s->data_length) {
+            s->buffer_cursor = n - buffer_pos;
+            return 0;
+        } else {
+            fseek(s->file, n, SEEK_SET);
+            _ReadBlockIntoStream(s);
+            return 0;
+        }
+        return 0;
+    } else {
+        return 1;
+    }
+}
+
 static size_t _MIOGetFileOffset(MIOStream *s) {
     return (ftell(s->file) - s->data_length + s->buffer_cursor);
+}
+
+/*
+*-------------------------------------------------------------------------------
+*                           Sample type converters
+*-------------------------------------------------------------------------------
+*/
+
+static size_t _BytesPerSampleType(_MIOSampleFormat af) {
+    switch(af) {
+        case FLOAT_32: return 4;
+        case FLOAT_64: return 8;
+        case UNSIGNED_INT_8: return 1;
+        case INT_16: return 2;
+        case INT_24: return 3;
+        case INT_32: return 4;
+        case INT_64: return 8;
+    }
+}
+
+static void _ConvertToFloat(void* input_buffer, float* output_buffer,
+                           _MIOSampleFormat input_type, size_t buffer_size) {
+    switch(input_type) {
+        case INT_16:
+            _int16_to_float32(input_buffer, output_buffer, buffer_size);
+            return;
+        case INT_24:
+            _int24_to_float32(input_buffer, output_buffer, buffer_size);
+            return;
+        case INT_32:
+            _int32_to_float32(input_buffer, output_buffer, buffer_size);
+            return;
+        case FLOAT_32:
+            memcpy(output_buffer, input_buffer, buffer_size * sizeof(float));
+            return;
+        default:
+            MIO_ERROR("Sample format [%d] converter needs implemented", input_type);
+            return;
+    }
+}
+static void _ConvertFromFloat(float* input_buffer, void* output_buffer,
+                            _MIOSampleFormat output_type, size_t buffer_size) {
+    switch(output_type) {
+        case INT_16:
+            _float32_to_int16(input_buffer, output_buffer, buffer_size);
+            return;
+        case INT_24:
+            _float32_to_int24(input_buffer, output_buffer, buffer_size);
+            return;
+        case INT_32:
+            _float32_to_int32(input_buffer, output_buffer, buffer_size);
+            return;
+        case FLOAT_32:
+            memcpy(output_buffer, input_buffer, buffer_size * sizeof(float));
+            return;
+        default:
+            MIO_ERROR("Sample format [%d] converter needs implemented", output_type);
+            return;
+    }
+}
+static inline void _int16_to_float32(int16_t* in, float* out, uint32_t size) {
+    for(uint32_t i = 0; i < size; i++) {
+        out[i] = in[i] / 32768.0f;
+    }
+}
+
+static inline void _int24_to_float32(void* in, float* out, uint32_t size) {
+    uint8_t* ib = (uint8_t*)in;
+    //NOTE: The only supported architecture is little endian
+    for(uint32_t i = 0; i < size; i++) {
+
+        int32_t tmp = (ib[i*3 + 0]) |
+                      (ib[i*3 + 1] << 8) |
+                      (ib[i*3 + 2] << 16);
+
+        if(tmp & 0x800000)
+            tmp |= 0xFF000000;
+
+        out[i] = tmp / 8388608.0f;
+    }
+}
+
+static inline void _int32_to_float32(int32_t* in, float* out, uint32_t size) {
+    for(uint32_t i = 0; i < size; i++) {
+        out[i] = in[i] / 2147483648.0f;
+    }
+}
+
+
+static inline void _float32_to_int16(float* in, int16_t* out, uint32_t size) {
+    for(uint32_t i = 0; i < size; i++) {
+        out[i] = in[i] * 32767.f; //Slight loss of precision for negative samples
+    }
+}
+
+static inline void _float32_to_int24(float* in, void* out, uint32_t size) {
+    uint8_t* ob = (uint8_t*)out;
+    int32_t tmp;
+    for(uint32_t i = 0; i < size; i++) {
+        tmp = in[i] * 8388607.f;
+        // NOTE: Little endian byte order assumed
+        ob[(i * 3) + 0] = tmp & 0xFF;
+        ob[(i * 3) + 1] = (tmp >> 8) & 0xFF;
+        ob[(i * 3) + 2] = (tmp >> 16) & 0xFF;
+    }
+}
+
+static inline void _float32_to_int32(float* in, int32_t* out, uint32_t size) {
+    for(uint32_t i = 0; i < size; i++) {
+        out[i] = in[i] * 2147483647.f;
+    }
 }
 
 /*
@@ -701,6 +924,17 @@ static size_t _MIOGetFileOffset(MIOStream *s) {
 *                             WAV Function Definitions
 *-------------------------------------------------------------------------------
 */
+
+static size_t _WAV_ReadData(MIOStream *s, float* data, size_t num_samples) {
+    size_t num_left = (s->wav.data.sz - s->wav.data.dc) / s->wav.data.bps;
+    if(!num_left)
+        return 0;
+    size_t num_to_read = MIO_MIN(num_samples, num_left);
+    _MIOReadBytes(s, s->tmp_buf, num_to_read * s->wav.data.bps);
+    _ConvertToFloat(s->tmp_buf, data, s->sample_format, num_to_read);
+    s->wav.data.dc += num_to_read * s->wav.data.bps;
+    return num_to_read;
+}
 
 static int _WAV_TagCmp(const char* tag1, const char* tag2) {
     return ((tag1[0] == tag2[0]) && (tag1[1] == tag2[1])) &&
@@ -721,6 +955,31 @@ static int _WAV_ReadFMTChunk(MIOStream *s) {
                _MIOReadBytes2(s, &s->wav.fmt.bb) ||
                _MIOReadBytes2(s, &s->wav.fmt.bs))
                 return 1;
+
+            if(s->wav.fmt.af == WAVE_FORMAT_PCM) {
+                /* The format is uncompressed integers based on the size */
+                if(s->wav.fmt.bs % 8 != 0) {
+                    MIO_ERROR("Bit depths that are not a multiple of 8 are not supported");
+                    return 1;
+                }
+
+                if(s->wav.fmt.bs == 8) {
+                    s->sample_format = UNSIGNED_INT_8;
+                } else if (s->wav.fmt.bs == 16) {
+                    s->sample_format = INT_16;
+                } else if (s->wav.fmt.bs == 24) {
+                    s->sample_format = INT_24;
+                } else if (s->wav.fmt.bs == 32) {
+                    s->sample_format = INT_32;
+                } else {
+                    MIO_ERROR("Bit depth of [%d] is not supported", s->wav.fmt.bs);
+                    return 1;
+                }
+            } else if(s->wav.fmt.af == WAVE_FORMAT_IEEE_FLOAT) {
+                s->sample_format = FLOAT_32;
+            } else {
+                MIO_ERROR("WAV Audio encoding [%d] is not supported", s->wav.fmt.af);
+            }
             break;
         }
         case 18:
@@ -733,8 +992,34 @@ static int _WAV_ReadFMTChunk(MIOStream *s) {
                _MIOReadBytes2(s, &s->wav.fmt.bs) ||
                _MIOReadBytes2(s, &s->wav.fmt.esz))
                 return 1;
+
             if(s->wav.fmt.esz != 0)
                 return 1;
+
+            if(s->wav.fmt.af == WAVE_FORMAT_PCM) {
+                /* The format is uncompressed integers based on the size */
+                if(s->wav.fmt.bs % 8 != 0) {
+                    MIO_ERROR("Bit depths that are not a multiple of 8 are not supported");
+                    return 1;
+                }
+
+                if(s->wav.fmt.bs == 8) {
+                    s->sample_format = UNSIGNED_INT_8;
+                } else if (s->wav.fmt.bs == 16) {
+                    s->sample_format = INT_16;
+                } else if (s->wav.fmt.bs == 24) {
+                    s->sample_format = INT_24;
+                } else if (s->wav.fmt.bs == 32) {
+                    s->sample_format = INT_32;
+                } else {
+                    MIO_ERROR("Bit depth of [%d] is not supported", s->wav.fmt.bs);
+                    return 1;
+                }
+            } else if(s->wav.fmt.af == WAVE_FORMAT_IEEE_FLOAT) {
+                s->sample_format = FLOAT_32;
+            } else {
+                MIO_ERROR("WAV Audio encoding [%d] is not supported", s->wav.fmt.af);
+            }
             break;
         }
         case 40:
@@ -753,11 +1038,16 @@ static int _WAV_ReadFMTChunk(MIOStream *s) {
                _MIOReadBytes4(s, &s->wav.fmt.cm) ||
                _MIOReadBytes16(s, &s->wav.fmt.sfg))
                 return 1;
+            MIO_ERROR("TODO: 40 Byte fmt chunk needs implemented");
+            return 1;
             break;
         }
         default:
             return 1;
     }
+
+    s->wav.data.bps = _BytesPerSampleType(s->sample_format);
+
     return 0;
 }
 
@@ -767,6 +1057,21 @@ static int _WAV_ReadChunkUnknown(MIOStream *s) {
         return 1;
 
     _MIOSkipBytes(s, length);
+    return 0;
+}
+
+static int _WAV_ReadFACTChunk(MIOStream *s) {
+    if(_MIOReadBytes4(s, &s->wav.fact.sz))
+        return 1;
+
+    s->wav.fact.offset = _MIOGetFileOffset(s);
+
+    if(_MIOReadBytes4(s, &s->wav.fact.ns))
+        return 1;
+
+    if(s->wav.fact.sz > 4)
+        _MIOSkipBytes(s, s->wav.fact.sz - 4);
+
     return 0;
 }
 
@@ -868,7 +1173,7 @@ static int _WAV_ReadLISTChunk(MIOStream *s) {
              * not word aligned (i.e. tag_length & 1 is not 0) then a
              * padding byte is added to the end of the text, it is not
              * guaranteed that text will be null terminated, but any
-             * files sourced from ffmpeg will be */
+             * files sourced using ffmpeg will be */
             do {
                 if(_MIOReadBytes4(s, list_tag))
                     return 1;
@@ -934,6 +1239,9 @@ static int _WAV_ReadHeaderChunks(MIOStream *s) {
         } else if(_WAV_TagCmp(cur_tag, "LIST")) {
             if(_WAV_ReadLISTChunk(s))
                 return 1;
+        } else if(_WAV_TagCmp(cur_tag, "fact")) {
+            if(_WAV_ReadFACTChunk(s))
+                return 1;
         } else {
             uint32_t len;
             if(_MIOPeekBytes(s, &len, 4) != 4)
@@ -946,6 +1254,9 @@ static int _WAV_ReadHeaderChunks(MIOStream *s) {
         if(_MIOReadBytes4(s, cur_tag))
             return 1;
     }
+
+    if(_MIOSeekToOffset(s, s->wav.data.offset))
+        return 1;
 
     return 0;
 }
