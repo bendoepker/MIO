@@ -784,6 +784,7 @@ static int _MIOSeekToOffset(MIOStream *s, size_t n) {
     if(!s)
         return 1;
 
+    MIO_INFO("HERE");
     if(s->mode == READ) {
         if(s->file_length < n)
             return 1;
@@ -794,6 +795,7 @@ static int _MIOSeekToOffset(MIOStream *s, size_t n) {
             s->buffer_cursor = n - buffer_pos;
             return 0;
         } else {
+            if(s->eof) s->eof = 0;
             fseek(s->file, n, SEEK_SET);
             _ReadBlockIntoStream(s);
             return 0;
@@ -930,10 +932,10 @@ static size_t _WAV_ReadData(MIOStream *s, float* data, size_t num_samples) {
     if(!num_left)
         return 0;
     size_t num_to_read = MIO_MIN(num_samples, num_left);
-    _MIOReadBytes(s, s->tmp_buf, num_to_read * s->wav.data.bps);
-    _ConvertToFloat(s->tmp_buf, data, s->sample_format, num_to_read);
-    s->wav.data.dc += num_to_read * s->wav.data.bps;
-    return num_to_read;
+    size_t num_read = _MIOReadBytes(s, s->tmp_buf, num_to_read * s->wav.data.bps);
+    _ConvertToFloat(s->tmp_buf, data, s->sample_format, num_read / s->wav.data.bps);
+    s->wav.data.dc += num_read * s->wav.data.bps;
+    return num_read / s->wav.data.bps;
 }
 
 static int _WAV_TagCmp(const char* tag1, const char* tag2) {
@@ -1251,7 +1253,7 @@ static int _WAV_ReadHeaderChunks(MIOStream *s) {
                 return 1;
         }
 
-        if(_MIOReadBytes4(s, cur_tag))
+        if(!s->eof && _MIOReadBytes4(s, cur_tag))
             return 1;
     }
 
